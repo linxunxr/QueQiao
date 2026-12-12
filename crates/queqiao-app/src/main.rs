@@ -565,7 +565,7 @@ fn start_snowluma(state: tauri::State<'_, BridgeState>) -> Result<String, String
     let launcher = std::path::Path::new(&dir).join("launcher.bat");
     if !launcher.exists() {
         return Err(format!(
-            "{} 下没有 launcher.bat——请先安装 SnowLuma（安装器可从官方渠道下载）",
+            "{} 下没有 launcher.bat——请确认该目录是 SnowLuma 发行包根（设置页 snowluma.homeDir）；发行包需自备，鹊桥不提供下载",
             dir
         ));
     }

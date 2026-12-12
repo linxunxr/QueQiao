@@ -4,8 +4,9 @@
 # 流程（每步先检测、已装即跳过，可反复运行）：
 #   1. DSH（DeepSeek Harness）：检测 ~/.dsh；未装则打开官方渠道引导安装（DSH
 #      需账号与安装向导，无法无人值守），装好后按回车继续。
-#   2. SnowLuma：检测用户指定目录；未装则从官方 GitHub Releases 下载**原样
-#      发行包**解压安装（A 档授权形态：仅官方渠道、不修改、不镜像）。
+#   2. SnowLuma：检测用户指定目录；未装则尝试从官方 GitHub Releases 下载**原样
+#      发行包**解压安装（A 档授权形态：仅官方渠道、不修改、不镜像）。上游仓库
+#      2026-11 起已非公开、Release 对外 404——渠道不可达时提示自备，不代为分发。
 #   3. preset：把仓库 dsh/agent-presets/（qq-chat / qq-chat-v2）部署到
 #      ~/.dsh/agent-presets/。
 #   4. queqiao：构建 release + dist 布局。
@@ -21,7 +22,7 @@ param(
     # 鹊桥安装目录（exe/config/state 的家）。未传时交互式询问（回车采用
     # 缺省 %LOCALAPPDATA%\QueQiao，或输入任意路径）。
     [string]$InstallDir = '',
-    # SnowLuma 安装目录（未传时扫描常见位置 → 交互询问 → 下载安装的兜底目录）。
+    # SnowLuma 安装目录（未传时扫描常见位置 → 交互询问 → 尝试下载安装的兜底目录）。
     [string]$SnowLumaHome = $env:SNOWLUMA_HOME,
     # Node 版桥路径（可选：迁移已有 config/state）。
     [string]$NodeBridge = $env:QUEQIAO_NODE_BRIDGE
@@ -116,6 +117,19 @@ Write-Step 2 'SnowLuma'
 function Test-SnowLuma($dir) {
     (Test-Path $dir) -and (Test-Path (Join-Path $dir 'index.mjs'))
 }
+# 官方 Releases 的 latest 元数据：上游应答时返回 release 对象；不可达/出错返回
+# $null，并把 HTTP 状态写进 $script:SnowLumaChannelStatus（没拿到响应 = 0）——
+# 404（上游转私）与网络故障分开提示，别把 GitHub 的 404 原文甩给用户。
+function Get-SnowLumaRelease($ApiUrl) {
+    $script:SnowLumaChannelStatus = 0
+    try {
+        return Invoke-RestMethod $ApiUrl -TimeoutSec 15
+    } catch {
+        $resp = $_.Exception.Response
+        if ($resp) { $script:SnowLumaChannelStatus = [int]$resp.StatusCode }
+        return $null
+    }
+}
 if (-not $SnowLumaHome -or -not (Test-SnowLuma $SnowLumaHome)) {
     if ($SnowLumaHome) { Write-Info "指定位置未找到 SnowLuma（$SnowLumaHome），进入扫描…" }
     $candidates = @(
@@ -144,7 +158,8 @@ if (-not $SnowLumaHome -or -not (Test-SnowLuma $SnowLumaHome)) {
         # 未装或装在未知位置：先问，避免给已装用户重复下载 40MB。
         Write-Info '未在常见位置找到 SnowLuma（扫描了用户目录/本地程序目录/常见盘符根，'
         Write-Info '以及 config.json 里的 snowluma.homeDir）。'
-        $answer = Read-Host '  若已安装在别处，输入其目录（发行包根，含 index.mjs）；直接回车 = 全新下载安装'
+        Write-Info 'SnowLuma 上游仓库已转为非公开（2026-11 起），官方渠道多半下载不到，发行包需自备。'
+        $answer = Read-Host '  已有发行包请输入其目录（发行包根，含 index.mjs）；直接回车 = 尝试从官方渠道下载'
         $trimmed = if ($null -ne $answer) { "$answer".Trim() } else { '' }
         if ($trimmed -and (Test-Snowluma $trimmed)) {
             $SnowLumaHome = $trimmed
@@ -158,11 +173,34 @@ if (-not $SnowLumaHome -or -not (Test-SnowLuma $SnowLumaHome)) {
     }
 }
 $slExe = Join-Path $SnowLumaHome 'index.mjs'
+if (-not (Test-Snowluma $SnowLumaHome)) {
+    Write-Info "未检测到 SnowLuma（$SnowLumaHome）。尝试从官方 GitHub Releases 获取 win-x64 发行包…"
+    $rel = Get-SnowLumaRelease 'https://api.github.com/repos/SnowLuma/SnowLuma/releases/latest'
+    if (-not $rel) {
+        # 渠道不可达（上游转私后的常态）：鹊桥不镜像、不分发发行包（授权边界），
+        # 只能请用户自备——给一次改指本地目录的机会，再不行就明确终止。
+        Write-Host ''
+        if ($script:SnowLumaChannelStatus -eq 404) {
+            Write-Info '官方渠道不可达：SnowLuma 上游仓库已转为非公开（2026-11 起），Release 对外 404。'
+            Write-Info '发行包需自备——上游目前没有公开的获取渠道；拿到后重跑本脚本并输入其目录。'
+        } else {
+            Write-Info "官方渠道不可达（HTTP 状态 $($script:SnowLumaChannelStatus)，0 = 连接失败或超时）——网络不通或 GitHub 故障时可稍后重跑。"
+        }
+        Write-Info '鹊桥不镜像、不分发 SnowLuma 发行包（授权边界），无法代为下载。'
+        Write-Info '已通过其他途径拿到发行包的话，请在下面输入它的目录（发行包根，含 index.mjs）。'
+        $answer = Read-Host '  发行包目录（直接回车 = 放弃，安装无法继续）'
+        $trimmed = if ($null -ne $answer) { "$answer".Trim() } else { '' }
+        if ($trimmed -and (Test-Snowluma $trimmed)) {
+            $SnowLumaHome = $trimmed
+            Write-Ok "使用指定目录：$SnowLumaHome"
+        } else {
+            throw 'SnowLuma 发行包本地未找到、官方渠道也不可用——安装无法继续。'
+        }
+    }
+}
 if (Test-Snowluma $SnowLumaHome) {
-    # 已装（含刚指定的目录）：跳过下载。
+    # 已装（含渠道不可达后改指的本地目录）：跳过下载。
 } else {
-    Write-Info "未检测到 SnowLuma（$SnowLumaHome）。从官方 GitHub Releases 下载 win-x64 发行包…"
-    $rel = Invoke-RestMethod 'https://api.github.com/repos/SnowLuma/SnowLuma/releases/latest'
     $asset = $rel.assets | Where-Object { $_.name -match 'win-x64(?<!lite)\.zip$' -or ($_.name -match 'win-x64' -and $_.name -notmatch 'lite') } | Select-Object -First 1
     if (-not $asset) { throw "官方 Releases 未找到 win-x64 资产（tag $($rel.tag_name)）——请手工安装后重跑" }
     Write-Info "下载 $($asset.name)（$([math]::Round($asset.size/1MB))MB，原样不修改）…"
