@@ -30,7 +30,15 @@ struct BridgeState {
     path: Mutex<Option<std::path::PathBuf>>,
     /// 安装目录（桥的工作目录 = 它的 home：config.json/state 都在这里）。
     home: std::path::PathBuf,
+    /// 桥 stdout/stderr 的近期行（环形，老→新）。事件没有回放：桥在页面注册
+    /// 监听之前打的行（启动期最初一两秒）没人接，页面加载后从这里补拉。
+    recent_lines: Mutex<std::collections::VecDeque<String>>,
+    /// 本次客户端运行期间最近一次桥进程自行退出的状态。
+    last_exit: Mutex<Option<std::process::ExitStatus>>,
 }
+
+/// 桥输出缓冲上限（与 UI 日志区的行数上限一致）。
+const BRIDGE_LINE_BUFFER: usize = 500;
 
 /// 读升级脚本留下的一次性桥自启标记（state/bridge-autostart）。
 /// Some(true/false) = 按升级前状态决定是否拉桥（读后即删）；None = 正常
@@ -223,12 +231,12 @@ impl BridgeState {
             .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| format!("启动桥失败：{e}"))?;
-        // stdout/stderr 逐行读 → 前端日志流。
+        // stdout/stderr 逐行读 → 近期缓冲 + 前端日志流。
         if let Some(out) = child.stdout.take() {
             let app = app.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    let _ = app.emit("bridge-log", line);
+                    push_bridge_line(&app, line);
                 }
             });
         }
@@ -236,12 +244,14 @@ impl BridgeState {
             let app = app.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    let _ = app.emit("bridge-log", format!("[stderr] {line}"));
+                    push_bridge_line(&app, format!("[stderr] {line}"));
                 }
             });
         }
+        let pid = child.id();
         *self.child.lock().map_err(|e| e.to_string())? = Some(child);
         let _ = app.emit("bridge-state", serde_json::json!({ "running": true }));
+        watch_bridge_exit(app.clone(), pid);
         Ok(())
     }
 
@@ -257,6 +267,123 @@ impl BridgeState {
             None => Ok(false),
         }
     }
+}
+
+/// 桥的一行输出：进近期缓冲，并发事件。
+fn push_bridge_line(app: &tauri::AppHandle, line: String) {
+    {
+        let state = app.state::<BridgeState>();
+        if let Ok(mut buf) = state.recent_lines.lock() {
+            push_recent_line(&mut buf, line.clone());
+        }
+    }
+    let _ = app.emit("bridge-log", line);
+}
+
+/// 环形追加：超过上限丢最老的。
+fn push_recent_line(buf: &mut std::collections::VecDeque<String>, line: String) {
+    if buf.len() >= BRIDGE_LINE_BUFFER {
+        buf.pop_front();
+    }
+    buf.push_back(line);
+}
+
+/// 桥退出监视：只报「进程自己结束」（panic / 自行退出），带退出码发
+/// `bridge-exit`。没有它，崩溃与手动停止、从未启动在界面上都是「已停止」——
+/// 而桥崩在启动期时控制台接口根本没起来，界面连原因都拉不到（2026-12-11
+/// 真机：连崩四次，面板只剩「日志回放失败：Failed to fetch」）。
+fn watch_bridge_exit(app: tauri::AppHandle, pid: u32) {
+    std::thread::spawn(move || {
+        let state = app.state::<BridgeState>();
+        let poll = std::time::Duration::from_millis(500);
+        let Some(status) = wait_bridge_exit(&state.child, pid, poll) else {
+            return;
+        };
+        if let Ok(mut last) = state.last_exit.lock() {
+            *last = Some(status);
+        }
+        let _ = app.emit("bridge-exit", serde_json::json!({ "code": status.code() }));
+    });
+}
+
+/// 轮询到本次拉起的桥进程自己结束为止，返回它的退出状态并把它从槽位摘走。
+/// 槽里已不是这个进程（被 `stop` 摘走 / 换成新桥）则返回 None——那不是它的
+/// 退出，不报；`try_wait` 出错同样不报、不动槽。
+fn wait_bridge_exit(
+    slot: &Mutex<Option<Child>>,
+    pid: u32,
+    poll: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        let exited = {
+            let mut guard = slot.lock().ok()?;
+            match guard.as_mut() {
+                Some(p) if p.id() == pid => match p.try_wait() {
+                    Ok(Some(status)) => {
+                        *guard = None;
+                        Some(status)
+                    }
+                    Ok(None) => None,
+                    Err(_) => return None,
+                },
+                _ => return None,
+            }
+        };
+        if exited.is_some() {
+            return exited;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// 桥离线时的日志尾部：直读 `state/bridge.log`。桥一崩，`/api/logs/tail` 就拉
+/// 不到了，而 panic 原因恰恰只落在这个文件里。形状与桥端一致：时间序（老→新）
+/// 的末尾 n 行、跳过空行，供 UI 离线回放。
+#[tauri::command]
+async fn bridge_log_tail(
+    state: tauri::State<'_, BridgeState>,
+    n: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let path = state.home.join("state").join("bridge.log");
+    tauri::async_runtime::spawn_blocking(move || tail_lines(&path, n.unwrap_or(150)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 页面加载时补拉：桥的近期输出与最近一次自行退出的退出码。桥在页面注册
+/// 监听之前就崩溃退出的那类启动失败（配置读不出来即退、端口绑定失败），事件
+/// 流没人接；而原因恰恰只在 stdout/stderr 里（那时文件日志都还没初始化）。
+/// `lines` 老→新；`lastExit` 为 null 表示本次运行期间桥没有自行退出过。
+#[tauri::command]
+fn bridge_session_log(state: tauri::State<'_, BridgeState>) -> serde_json::Value {
+    let lines: Vec<String> = state
+        .recent_lines
+        .lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default();
+    let last_exit = state
+        .last_exit
+        .lock()
+        .ok()
+        .and_then(|last| (*last).map(|s| s.code()));
+    serde_json::json!({
+        "lines": lines,
+        "lastExit": last_exit.map(|code| serde_json::json!({ "code": code })),
+    })
+}
+
+/// 文件末尾 n 行（与桥端 `/api/logs/tail` 同序同口径，n 封顶 1000）。字节读 +
+/// 有损解码：崩溃时截断的多字节字符不该让整个尾部读不出来。
+fn tail_lines(path: &std::path::Path, n: usize) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读 {} 失败：{e}", path.display()))?;
+    Ok(tail_of_text(&String::from_utf8_lossy(&bytes), n))
+}
+
+fn tail_of_text(text: &str, n: usize) -> Vec<String> {
+    let mut tail: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    let skip = tail.len().saturating_sub(n.clamp(1, 1000));
+    tail.drain(..skip);
+    tail.into_iter().map(str::to_owned).collect()
 }
 
 #[tauri::command]
@@ -379,10 +506,19 @@ fn probe_components(snowluma_dir: &str) -> (bool, bool, bool) {
         Some(t) => t,
         None => return (false, false, false),
     };
+    parse_probe_output(&text, snowluma_dir)
+}
+
+/// 解析探测脚本的 `dsh|snowluma|bridge` 输出。homeDir 未配置时 `-like '**'`
+/// 会匹配一切进程，SnowLuma 列不可信、恒判未运行——但那一列仍须消费掉：曾写成
+/// `!dir.is_empty() && it.next()`，`&&` 短路跳过了 `it.next()`，桥那一列错位读到
+/// SnowLuma 的 True，homeDir 为空时桥卡片恒显「启动中」、永远到不了「已停止」
+///（2026-12-12 真机验证暴露）。
+fn parse_probe_output(text: &str, snowluma_dir: &str) -> (bool, bool, bool) {
     let mut it = text.split('|').map(|t| t.trim() == "True");
     let dsh = it.next().unwrap_or(false);
-    // homeDir 未配置时 `-like '**'` 会匹配一切进程——恒判未运行。
-    let snowluma = !snowluma_dir.trim().is_empty() && it.next().unwrap_or(false);
+    let snowluma_proc = it.next().unwrap_or(false);
+    let snowluma = !snowluma_dir.trim().is_empty() && snowluma_proc;
     (dsh, snowluma, it.next().unwrap_or(false))
 }
 
@@ -774,6 +910,8 @@ fn main() {
             bridge_status,
             bridge_start,
             bridge_stop,
+            bridge_log_tail,
+            bridge_session_log,
             app_version,
             components_status,
             config_read_direct,
@@ -1072,5 +1210,175 @@ mod direct_read_tests {
         assert_eq!(v["roles"], serde_json::json!([]));
         assert!(v["current"].is_null());
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod log_tail_tests {
+    use super::*;
+
+    /// 文件尾部口径与桥端 /api/logs/tail 一致：时间序老→新、跳过空行、n 封顶。
+    #[test]
+    fn tail_of_text_matches_bridge_api_order() {
+        let text = "[07:57:15] a\n[07:57:47] b\n\n[07:58:22] c\n";
+        assert_eq!(tail_of_text(text, 2), vec!["[07:57:47] b", "[07:58:22] c"]);
+        assert_eq!(
+            tail_of_text(text, 150),
+            vec!["[07:57:15] a", "[07:57:47] b", "[07:58:22] c"]
+        );
+        assert!(tail_of_text("", 10).is_empty());
+    }
+
+    /// 崩溃时写了一半的多字节字符：有损解码，尾部照常读出；文件缺失明确报错
+    ///（UI 回落到失败提示行）。
+    #[test]
+    fn tail_lines_survives_truncated_utf8() {
+        let dir = std::env::temp_dir().join(format!("qq-app-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.log");
+        let mut bytes = "[07:58:22] [bridge] PANIC: 状态文件损坏"
+            .as_bytes()
+            .to_vec();
+        bytes.truncate(bytes.len() - 2);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let lines = tail_lines(&path, 10).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[07:58:22] [bridge] PANIC: "));
+        assert!(
+            tail_lines(&dir.join("nope.log"), 10).is_err(),
+            "文件缺失报错"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 近期缓冲是环形的：超过上限丢最老的，顺序保持老→新。
+    #[test]
+    fn recent_line_buffer_is_bounded() {
+        let mut buf = std::collections::VecDeque::new();
+        for i in 0..(BRIDGE_LINE_BUFFER + 100) {
+            push_recent_line(&mut buf, format!("line-{i}"));
+        }
+        assert_eq!(buf.len(), BRIDGE_LINE_BUFFER);
+        assert_eq!(buf.front().map(String::as_str), Some("line-100"));
+        assert_eq!(buf.back().map(String::as_str), Some("line-599"));
+    }
+
+    /// 探测输出三列按位对齐：homeDir 为空时 SnowLuma 列丢弃（`-like '**'` 恒
+    /// 真），但桥那一列不能错位读到它——曾因 `&&` 短路跳过 it.next()，桥恒判「在」。
+    #[test]
+    fn parse_probe_output_keeps_columns_aligned() {
+        assert_eq!(
+            parse_probe_output("True|True|False", ""),
+            (true, false, false)
+        );
+        assert_eq!(
+            parse_probe_output("True|True|False", "D:\\x"),
+            (true, true, false),
+            "homeDir 有值时 SnowLuma 列照常采信"
+        );
+        assert_eq!(
+            parse_probe_output("False|True|True", ""),
+            (false, false, true)
+        );
+        assert_eq!(
+            parse_probe_output("False|True|True", "D:\\x"),
+            (false, true, true)
+        );
+        assert_eq!(parse_probe_output("", ""), (false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod bridge_exit_tests {
+    use super::*;
+
+    /// 进程自己结束：拿到退出码（101 = Rust panic）并把它从槽位摘走。
+    #[cfg(windows)]
+    #[test]
+    fn wait_bridge_exit_reports_self_exit_code() {
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "101"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let slot = Mutex::new(Some(child));
+        let pid = slot.lock().unwrap().as_ref().unwrap().id();
+        let poll = std::time::Duration::from_millis(50);
+        let status = wait_bridge_exit(&slot, pid, poll).unwrap();
+        assert_eq!(status.code(), Some(101));
+        assert!(slot.lock().unwrap().is_none(), "已结束的子进程从槽位摘走");
+    }
+
+    /// 槽里不是它（换成别的进程 / 已被 stop 摘走）：不是它的退出——不报、不动槽。
+    #[cfg(windows)]
+    #[test]
+    fn wait_bridge_exit_ignores_other_process() {
+        let child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let real_pid = child.id();
+        let slot = Mutex::new(Some(child));
+        let poll = std::time::Duration::from_millis(50);
+        // Windows 的 pid 是 4 的倍数，u32::MAX 不可能是真实进程。
+        assert!(wait_bridge_exit(&slot, u32::MAX, poll).is_none());
+        assert!(slot.lock().unwrap().is_some(), "别人的进程不动槽");
+        {
+            let mut guard = slot.lock().unwrap();
+            let child = guard.as_mut().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+            *guard = None;
+        }
+        assert!(wait_bridge_exit(&slot, real_pid, poll).is_none());
+    }
+}
+
+#[cfg(test)]
+mod event_capability_tests {
+    /// UI 用到 T.event.listen 就必须有 capability 授权：Tauri 2 对插件命令
+    /// （plugin:event|listen）查授权表，没有 capability 就一律拒绝。应用自定义
+    /// 命令不走 ACL——于是按钮、卡片全正常，唯独事件流静默失效（实时日志 /
+    /// 桥状态 / 更新进度自 2026-10-22 建工程起从未生效，2026-12-12 才发现）。
+    #[test]
+    fn capability_grants_event_listen_to_main_window() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let perms = cap["permissions"]
+            .as_array()
+            .expect("capabilities/default.json 须有 permissions 数组");
+        assert!(
+            perms.contains(&serde_json::json!("core:event:allow-listen")),
+            "缺 core:event:allow-listen：{perms:?}"
+        );
+        assert_eq!(
+            cap["windows"],
+            serde_json::json!(["main"]),
+            "授权对象须是主窗口 main"
+        );
+    }
+
+    /// 界面注册的事件监听清单：增删任何一路都该是有意的，连同这里的断言。
+    #[test]
+    fn ui_registers_expected_event_listeners() {
+        let ui = include_str!("../ui/index.html");
+        for ev in [
+            "bridge-log",
+            "bridge-state",
+            "bridge-exit",
+            "update-progress",
+        ] {
+            assert!(
+                ui.contains(&format!("T.event.listen('{ev}'")),
+                "UI 应监听 {ev}"
+            );
+        }
     }
 }

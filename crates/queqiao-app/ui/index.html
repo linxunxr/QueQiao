@@ -680,6 +680,26 @@ if (T) T.event.listen('bridge-log', e => {
   renderLogTop($('log'), e.payload);
 });
 if (T) T.event.listen('bridge-state', () => refreshComponents());
+// 桥进程退出（崩溃 / 自行退出；手动停止不经这里）：原因只在 bridge.log 里。
+// 先回放再写提示——回放会改写面板，提示行要留在最上面。
+// 退出码 101 是 Rust panic（启动期状态读取失败、端口绑定失败都走这里），0 是
+// 自行退出（升级脚本接管 / 已有实例在跑）。
+if (T) T.event.listen('bridge-exit', async e => {
+  await replayLog();
+  const code = e && e.payload && typeof e.payload.code === 'number' ? e.payload.code : null;
+  renderLogTop($('log'), bridgeExitNotice(code));
+  toast('桥进程已退出（' + (code === null ? '退出码未知' : '退出码 ' + code) + '），原因见运行日志', false);
+  // 进程没了是确定的事实，卡片先落离线态——components_status 走 WMI 要等
+  // 1~5 秒，期间卡片若还停在「启动中」就和上面的退出提示自相矛盾。
+  bridgeOnline = false;
+  setCard('bridge', false, '已停止');
+  refreshComponents();
+});
+function bridgeExitNotice(code) {
+  if (code === 101) return '〔桥进程已退出：退出码 101（panic）——原因见下方日志〕';
+  if (code === 0) return '〔桥进程已退出：退出码 0——详见下方日志〕';
+  return '〔桥进程已退出：退出码 ' + (code === null ? '未知' : code) + '——原因见下方日志〕';
+}
 // 日志回放：bridge-log 事件是增量流，桥先于 UI 启动、启动期日志必错过——
 // 初始化与桥上线翻转时从桥拉尾部一次补齐（tail 是权威近期视图，直接替换；
 // 之后事件继续增量追加，与文件双写内容重叠无碍）。桥端返回时间序（老→新），
@@ -697,6 +717,11 @@ async function replayLog() {
     $('log').textContent = lines.slice().reverse().join('\n');
     logReplayFailed = false;
   } catch (e) {
+    // 连接级失败（桥进程不在 / 控制台还没起）→ 客户端直读 state/bridge.log 兜底：
+    // 桥崩在启动期时 panic 原因只在这个文件里，拉不到就等于没有（2026-12-11
+    // 真机：连崩四次，面板只剩下面那行失败提示）。HTTP 级失败（401 令牌失配、
+    // 端口被别的服务占着）不走兜底——那类问题必须显形。
+    if (T && e instanceof TypeError && await replayLogFromFile()) { logReplayFailed = false; return; }
     // 失败显形：回放链断（桥未起/令牌失配/端口漂移）不无声吞掉，顶部写
     // 诊断提示行；旧失败行先移除防持续失败时堆积，成功路径整体替换自清除。
     logReplayFailed = true;
@@ -705,7 +730,37 @@ async function replayLog() {
     $('log').textContent = ['〔日志回放失败：' + msg + '〕'].concat(kept).join('\n');
   }
 }
-replayLog();
+// 离线回放：经客户端读 bridge.log 尾部（桥端 /api/logs/tail 的文件版，同序同
+// 口径）。与在线回放的「整体替换」不同，这里合并——实时流里只在 stdout/stderr
+// 出现、没进文件的行（DSH 基址、[stderr] panic 栈、配置加载失败的提示）是
+// 崩溃现场最要紧的几行，不能被文件尾部冲掉。文件还不存在（桥从未跑过）
+// 返回 false，交给失败提示行。
+async function replayLogFromFile() {
+  try {
+    const lines = await T.core.invoke('bridge_log_tail', { n: 150 });
+    if (!lines || !lines.length) return false;
+    const existing = $('log').textContent ? $('log').textContent.split('\n') : [];
+    const seen = new Set(existing);
+    const merged = existing.concat(lines.slice().reverse().filter(x => !seen.has(x)));
+    $('log').textContent = merged.slice(0, LOG_MAX_LINES).join('\n');
+    return true;
+  } catch (e) { return false; }
+}
+// 页面加载：先补拉桥的近期输出（事件没有回放——桥在监听注册前打的行、退出
+// 提示只在这里），再回放文件尾部。顺序不能反：回放的合并与去重靠「面板里
+// 已有的行」。
+async function pullBridgeSessionLog() {
+  if (!T) return;
+  try {
+    const s = await T.core.invoke('bridge_session_log');
+    const seen = new Set($('log').textContent ? $('log').textContent.split('\n') : []);
+    // 缓冲老→新，逐行前插后仍是「新的在最上」。
+    (s && s.lines || []).forEach(l => { if (!seen.has(l)) { renderLogTop($('log'), l); seen.add(l); } });
+    // 桥在页面加载前就已自行退出：那次 bridge-exit 事件没人接，提示从这里补。
+    if (s && s.lastExit) renderLogTop($('log'), bridgeExitNotice(s.lastExit.code));
+  } catch (e) { /* 补拉失败不影响后面的回放 */ }
+}
+(async () => { await pullBridgeSessionLog(); replayLog(); })();
 
 // ── 会话概要（桥在线时读会话列表端点）───────────────────────────────────────
 let bridgeOnline = false;

@@ -106,6 +106,7 @@ config.json          主配置（深度合并默认，缺键不丢默认）
 state/sessions.json  会话 → DSH sessionId 映射
 state/social-v2.json 每会话状态（白名单式序列化：运行时字段绝不落盘）
 state/diary.jsonl    AI 日记（按日去重）
+state/bridge.log     桥运行日志（启动失败与 panic 的原因在这里；2000 行轮转为 .1）
 ```
 
 ## 开发
@@ -138,3 +139,4 @@ cargo clippy --all-targets \
 | 2026-10-22   | v0.1.1：自动更新（检测/显示更新内容/空闲时自动应用重启）、preset 分发、一键安装                               |
 | 2026-11-01   | 状态表刷新至实况（生产已切 Rust 版、M5 验收定义改写真机生产验收、M6 立项）；media 行更新（语音 ASR 已落地）   |
 | 2026-11-27   | SnowLuma 转私：README 增现状说明并去掉自动下载承诺；安装器不可达时提示改用本地目录；包内说明与客户端文案同步  |
+| 2026-12-12   | 文件布局补 state/bridge.log（桥运行日志：启动失败与 panic 的原因在此）                                        |

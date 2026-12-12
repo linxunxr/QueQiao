@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口：事件监听。Tauri 2 对插件命令（plugin:event|listen）查授权表，工程里没有 capability 就一律拒绝——而应用自定义命令不走 ACL，界面照常可用，唯独事件流静默失效（实时日志 / 桥状态 / 更新进度，2026-10-22 建工程起从未生效）。只授予监听，不开 emit。",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
