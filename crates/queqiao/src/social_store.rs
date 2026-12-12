@@ -7,7 +7,9 @@ use std::path::Path;
 use queqiao_core::action::IncomingMessage;
 use queqiao_core::runtime::SessionRuntime;
 
-use crate::state::{ConversationState, MessageRecord, SocialV2File, atomic_write_json};
+use crate::state::{
+    ConversationState, MessageRecord, SocialV2File, atomic_write_json, load_state_json,
+};
 
 /// 内存持久态 + 落盘。
 pub struct SocialStore {
@@ -23,15 +25,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 impl SocialStore {
+    /// Err 只剩 I/O 读失败：内容损坏已在 [`load_state_json`] 隔离并按空态
+    /// 继续。以前这里是 bin 的硬 panic——文件被蓝屏清零后桥连崩四次起不来
+    /// （2026-12-11 真机）。
     pub fn load(path: &Path, owner_qq: Option<u64>) -> Result<Self, String> {
-        let file = if path.exists() {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("读 {} 失败：{e}", path.display()))?;
-            serde_json::from_str::<SocialV2File>(text.trim_start_matches('\u{FEFF}'))
-                .map_err(|e| format!("{} 解析失败：{e}", path.display()))?
-        } else {
-            SocialV2File::default()
-        };
+        let file = load_state_json::<SocialV2File>(path)?;
         Ok(Self {
             paused: file.paused,
             conversations: file.conversations,
@@ -316,6 +314,29 @@ mod tests {
         // 落盘后重载：状态保持。
         let re = SocialStore::load(&path, Some(3388404701)).unwrap();
         assert_eq!(re.conversation("group:1").unwrap().last_unread_seq, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 坏文件不再拦启动：social-v2.json 被清零（2026-12-11 真机：蓝屏后
+    /// 130509 字节全 0x00，桥连崩四次）后按空库建出，坏文件已隔离，空库
+    /// 照常入库、落盘、重载。
+    #[test]
+    fn load_survives_zero_filled_file() {
+        let dir = std::env::temp_dir().join(format!("queqiao-ss-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("social-v2.json");
+        std::fs::write(&path, vec![0u8; 130509]).unwrap();
+
+        let mut store = SocialStore::load(&path, None).unwrap();
+        assert!(store.conversation_keys().is_empty());
+        assert!(!store.paused());
+        assert!(!path.exists(), "坏文件已让出原路径");
+
+        store.append_message("group:1", &msg("group:1", "重开后的第一条", "10001"), 1000);
+        store.save();
+        let re = SocialStore::load(&path, None).unwrap();
+        assert_eq!(re.conversation("group:1").unwrap().last_unread_seq, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

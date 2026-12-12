@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use queqiao_dsh::client::{DshClient, ReqwestTransport};
 use serde_json::{Value, json};
 
-use crate::state::{SessionsFile, encode_session_policy};
+use crate::state::{SessionsFile, encode_session_policy, load_state_json};
 
 /// 会话管理器：key（group:/private: id）→ DSH sessionId 映射 + 建会话 + 投递。
 pub struct SessionManager {
@@ -56,14 +56,9 @@ impl SessionManager {
         workspace_title: &str,
         agent_dir: &str,
     ) -> Result<Self, String> {
-        let sessions = if state_path.exists() {
-            let text = std::fs::read_to_string(state_path)
-                .map_err(|e| format!("读 {} 失败：{e}", state_path.display()))?;
-            serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
-                .map_err(|e| format!("{} 解析失败：{e}", state_path.display()))?
-        } else {
-            SessionsFile::default()
-        };
+        // Err 只剩 I/O 读失败；内容损坏已隔离并按空映射启动——会话在下次
+        // 消息到达时重建（以前这里是 bin 的硬 panic，见 state::load_state_json）。
+        let sessions = load_state_json::<SessionsFile>(state_path)?;
         Ok(Self {
             dsh,
             sessions,
@@ -394,6 +389,22 @@ mod tests {
         let manager =
             SessionManager::new(arc.clone(), path, "qq-chat-v2", "QQ 聊天", "agents").unwrap();
         (arc, manager)
+    }
+
+    /// 坏文件不再拦启动：sessions.json 被清零（2026-12-11 真机同类事故）后
+    /// 管理器照常建出、映射为空（会话下次消息触发重建），坏文件已隔离。
+    #[test]
+    fn corrupt_sessions_file_does_not_block_startup() {
+        let dir = std::env::temp_dir().join(format!("queqiao-sm-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+
+        let (_, manager) = manager_with(&path);
+        assert!(manager.mappings().is_empty(), "坏文件按空映射启动");
+        assert!(!path.exists(), "坏文件已让出原路径");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// agent_dir 必须绝对化：DSH 按自身 CWD 解析相对路径，相对即 ENOENT

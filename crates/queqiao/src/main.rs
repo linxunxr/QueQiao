@@ -582,6 +582,9 @@ fn discover(cfg: queqiao::config::Config) -> Option<Setup> {
         cfg.session_cwd.clone()
     };
     let preset = cfg.social_v2.agent_preset.clone();
+    // 两个状态文件的 expect 只剩 I/O 读失败才会触发：内容损坏已在加载层隔离
+    // 并按空态启动（2026-12-11 真机：social-v2.json 被蓝屏清零，这里曾是硬
+    // panic，桥连崩四次起不来）。成因不明的读失败不带着来路不明的状态起桥。
     let sessions = std::sync::Arc::new(std::sync::Mutex::new(
         queqiao::session_manager::SessionManager::new(
             dsh.clone(),
@@ -590,7 +593,7 @@ fn discover(cfg: queqiao::config::Config) -> Option<Setup> {
             &cfg.workspace_title,
             &agent_dir,
         )
-        .expect("sessions.json 加载失败"),
+        .expect("sessions.json 读取失败"),
     ));
     {
         let d = &cfg.dsh;
@@ -656,7 +659,7 @@ fn discover(cfg: queqiao::config::Config) -> Option<Setup> {
             &queqiao::paths::social_v2_path(),
             cfg.owner_qq.map(|o| o.0),
         )
-        .expect("social-v2.json 加载失败"),
+        .expect("social-v2.json 读取失败"),
     ));
 
     // 账号开了 OneBot HTTP 但没开 WS（或配置缺 wsServers）：与 SnowLuma 未就绪

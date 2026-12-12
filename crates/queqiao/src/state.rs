@@ -13,6 +13,8 @@
 //! 归默认（Node 当前 load 行为：`Array.isArray(...) ? ... : []`）。
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -343,15 +345,86 @@ pub struct SocialV2File {
 
 // ── 文件 IO ──────────────────────────────────────────────────────────────────
 
-/// 原子写 JSON（临时文件 + rename；Node atomicWriteJson 语义——读到一半的
-/// 读者永远看到完整旧文件或完整新文件）。失败时清理临时文件。
+/// 读 state/ 下的白名单持久态 JSON：文件缺失 → 默认值；**内容损坏 → 隔离坏
+/// 文件后按默认值继续**（见 [`quarantine_corrupt_file`]）；只有读失败才返回
+/// Err——占用/权限这类成因不明的情况不动原件，由调用方决定是否致命。
+pub fn load_state_json<T>(path: &Path) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    if !path.exists() {
+        return Ok(T::default());
+    }
+    // 字节读 + 有损解码：崩溃时截断的多字节字符是内容损坏，归解析失败处理——
+    // read_to_string 会把它报成 InvalidData，伪装成读失败。
+    let bytes = std::fs::read(path).map_err(|e| format!("读 {} 失败：{e}", path.display()))?;
+    match serde_json::from_str::<T>(String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}'))
+    {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            quarantine_corrupt_file(path, &format!("解析失败：{e}"));
+            Ok(T::default())
+        }
+    }
+}
+
+/// 状态文件内容损坏时的自愈：把坏文件改名隔离（`<文件名>.corrupt-<时间戳>`，
+/// 原件留在旁供事后取证），让加载方按空态继续——否则每次启动都卡死在同一个
+/// 坏文件上（2026-12-11 真机：social-v2.json 被蓝屏清零成 130509 个 0x00，
+/// 桥此后每次启动都解析失败 panic）。改名失败不算错：坏内容本就不可用，并发
+/// 加载方谁先隔离都一样。
+pub fn quarantine_corrupt_file(path: &Path, reason: &str) {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".corrupt-{}", compact_timestamp()));
+    let quarantined = path.with_file_name(name);
+    let msg = if std::fs::rename(path, &quarantined).is_ok() {
+        format!(
+            "状态文件内容损坏，已隔离并按空态继续：{} → {}（{reason}）",
+            path.display(),
+            quarantined.display()
+        )
+    } else {
+        format!(
+            "状态文件内容损坏，按空态继续（隔离改名失败，原件留在原处、下次落盘覆盖）：{}（{reason}）",
+            path.display()
+        )
+    };
+    crate::logging::log(&msg);
+    crate::logging::activity(&msg);
+}
+
+/// 隔离文件名用的时间戳（`20261212075822`）。
+fn compact_timestamp() -> String {
+    crate::logging::local_timestamp()
+        .map(|s| s.replace(['-', ' ', ':'], ""))
+        .unwrap_or_else(|| {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default()
+        })
+}
+
+/// 原子写 JSON（临时文件 → 落盘 → rename；Node atomicWriteJson 语义——读到
+/// 一半的读者永远看到完整旧文件或完整新文件）。失败时清理临时文件。
+///
+/// rename 前必须 `sync_all`：rename 与文件长度是元数据（NTFS 日志秒级提交），
+/// 数据却还在系统写缓存里——不落盘就 rename，掉电/蓝屏后目标文件「长度正确、
+/// 内容全零」（2026-12-11 真机，见 [`quarantine_corrupt_file`]）。落盘后再
+/// rename，崩溃后要么新文件完整就位、要么旧文件原样还在。
 pub fn atomic_write_json(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), hex_suffix()));
     let result = (|| -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
         }
-        std::fs::write(&tmp, text).map_err(|e| format!("写临时文件失败：{e}"))?;
+        let mut file = File::create(&tmp).map_err(|e| format!("写临时文件失败：{e}"))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("写临时文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("临时文件落盘失败：{e}"))?;
+        drop(file);
         // Windows 上目标被占用时 rename 会失败，短暂重试（Node renameWithRetry）。
         let mut last_err = None;
         for _ in 0..5 {
@@ -604,6 +677,87 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 坏状态文件自愈（2026-12-11 真机形状：蓝屏后 social-v2.json 长度正常、
+    /// 内容全 0x00）：解析失败 → 按默认值加载、坏文件让出原路径（否则下次
+    /// 落盘又写回坏内容之上）、坏内容改名留档。
+    #[test]
+    fn load_state_json_quarantines_zero_filled_file() {
+        let dir =
+            std::env::temp_dir().join(format!("queqiao-state-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("social-v2.json");
+        let zeroed = vec![0u8; 130509];
+        std::fs::write(&path, &zeroed).unwrap();
+
+        let file: SocialV2File = load_state_json(&path).unwrap();
+        assert_eq!(file, SocialV2File::default(), "坏文件按空态加载");
+        assert!(!path.exists(), "坏文件必须让出原路径");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 1, "目录里只剩隔离文件：{names:?}");
+        assert!(
+            names[0].starts_with("social-v2.json.corrupt-"),
+            "隔离文件名：{}",
+            names[0]
+        );
+        assert_eq!(
+            std::fs::read(dir.join(&names[0])).unwrap(),
+            zeroed,
+            "坏内容原样留档供取证"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 崩溃时写了一半的多字节字符属内容损坏：同样隔离，不被当成读失败。
+    #[test]
+    fn load_state_json_treats_truncated_utf8_as_corrupt() {
+        let dir = std::env::temp_dir().join(format!("queqiao-state-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.json");
+        let mut bytes = "{\"sessions\":{\"group:1\":\"会话".as_bytes().to_vec();
+        bytes.truncate(bytes.len() - 2); // 掐掉「话」的尾字节
+        std::fs::write(&path, &bytes).unwrap();
+
+        let file: SessionsFile = load_state_json(&path).unwrap();
+        assert_eq!(file, SessionsFile::default());
+        assert!(!path.exists(), "截断文件已隔离");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 缺失 → 默认值且不建文件；合法 → 原样解析（带 BOM 也认）；读失败（这里
+    /// 用目录占位模拟）→ Err 且不动原件——成因不明时不隔离。
+    #[test]
+    fn load_state_json_missing_valid_and_io_error() {
+        let dir = std::env::temp_dir().join(format!("queqiao-state-mix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        let file: SessionsFile = load_state_json(&missing).unwrap();
+        assert_eq!(file, SessionsFile::default());
+        assert!(!missing.exists(), "读不建文件");
+
+        let valid = dir.join("valid.json");
+        std::fs::write(&valid, "\u{FEFF}{\"sessions\":{\"group:1\":\"s-a\"}}").unwrap();
+        let file: SessionsFile = load_state_json(&valid).unwrap();
+        assert_eq!(file.sessions["group:1"], "s-a");
+        assert!(valid.exists(), "合法文件原样保留");
+
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(
+            load_state_json::<SessionsFile>(&blocked).is_err(),
+            "读失败上抛"
+        );
+        assert!(blocked.exists(), "读失败不动原件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
