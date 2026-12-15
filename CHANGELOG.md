@@ -9,6 +9,24 @@
 - **1.0.0 门槛**：M5 真机生产验收达成（关键机制 1~7 真机全踩修齐 + 生产持续运行无回归，2026-11-01 定义改写见 `docs/规格设计.md` §八.3）+ Node 版归档——"可用于生产"的承诺点；生产切换已于 2026-10-23 完成；
 - patch（0.1.x…0.3.x）：缺陷修复、文档与小步体验改进（用户反馈驱动的局部补齐，不构成功能域对齐）。
 
+## [0.6.3] - 2026-12-16
+
+### 修复
+
+- **桥把 agent 的失败回合记成成功回合：出错不退配额、不重投、不重建，群里也看不到报错（c064a3c 引入，2026-12-15 真机暴露）**：DSH 的 `turn/end` 事件里，结束原因 `data.reason` 是带 `kind` 的判别联合对象（失败时为 `{"kind":"error","error":{"message","code","status"}}`），而 `bridge_mux_envelope` 把它当字符串读——`as_str()` 对对象返回 `None` 且不报错，成败标志恒为「成功」。于是决策层 `on_turn_ended` 的整个失败分支自 10-22 起在生产里不可达：失败回合不退唤醒配额，503 这类瞬时错误不会退避重投，历史超限不会退役重建，群友看不到「agent 处理出错」；失败回合还因「成功且没动作」被计入无行动次数，误触「收敛唤醒配置」（当天真机两次）。修复：结束原因的判定挪进 `queqiao-dsh` 的 `turn_end_outcome`——`kind == "error"`（或带非空 `error` 成员）才算失败，原文取 `error.message`，缺省依次回退 `error.code` 与整个 reason 的 JSON（下游靠原文判定历史超限与瞬时错误）；`completed`、`max-tokens`、`aborted`、`blocked` 回合确实跑完，仍按成功。测试钉住真机会话 `session-49d192f9` 的两种失败载荷（带 `400: {…}` 包装与纯文本 message）。
+- **上下文窗口超限后会话一直卡着**：`is_history_limit_error` 只认 413 的 `chat_history_too_large` / `message_limit`，`context_length_exceeded` 这类报错会落到「把错误原文发进群」，而重投同样超限（当天真机：连续五个唤醒没有产出，DSH 自己的压缩恢复一再失败）。现在增认 `context_length_exceeded`、`exceeds context window`、`context_window_exceeded`（DSH 侧的 `error.code`），与 413 同走「退役 DSH 会话 + 3 秒后重投」，10 分钟冷却防循环，不走瞬时错误重投、也不把原文亮到群里。DSH 平时靠自己压缩恢复溢出，以 error 回合收尾说明恢复已失败，重建是最后出路。
+
+### 升级须知
+
+- 失败回合从此如实处置：agent 出错且既不属于可重试、也不属于历史超限时，群里会出现「⚠️ agent 处理出错：…」。以往版本这类错误是静默的——看到这行提示说明问题一直存在、只是现在显形了，不代表本版引入了新问题。
+- 上下文超限且 DSH 自己恢复不了时，该会话会被退役重建：DSH 侧的短期上下文清空重来，桥侧记忆（`memory.db`）、人格、日记保留。
+- 这次暴露问题的直接原因不在桥：omniroute 对聚合路由里缺窗口元数据的模型按 200,000 做窗口预检。使用聚合路由（如 `high-availability`）的部署若在 DSH 界面看到 `Input exceeds context window … limit 200000`，先到 omniroute 的「提供者 → 详情 → 可用模型」给对应模型点「上下文窗口覆盖」填上真实窗口（保存即生效，不必重启），卡住的会话不必重建。
+
+### 验证
+
+- 新增测试 10 条：`queqiao_dsh::turn` 6 条（两种真实失败载荷、其余收尾类型、缺省与回退、字符串兼容），`queqiao_core::retry` 3 条与 `runtime` 1 条（上下文超限的判定、不进重试路径、退役 + 3s 重投且不发群消息）。`cargo test` 427 通过 / 0 失败 / 4 忽略；`cargo fmt --all --check` 与两遍 `cargo clippy --all-targets -- -D warnings`（默认特性、特性组合）无告警。
+- **未做**：两个修复只在测试里验证，没有装到真实 DSH / omniroute 环境跑过；发版时真机上的失败回合处置仍是旧行为，升级后才会切换。
+
 ## [0.6.2] - 2026-12-12
 
 ### 修复
