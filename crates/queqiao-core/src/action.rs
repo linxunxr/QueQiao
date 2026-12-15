@@ -73,7 +73,7 @@ pub enum BridgeEvent {
         key: String,
         session_id: String,
         ok: bool,
-        /// 失败回合的错误文本（reason 原文；413 判定用）。
+        /// 失败回合的错误文本（`reason.error.message`，缺省回退 code；413 判定用）。
         error_text: Option<String>,
     },
     /// SnowLuma 心跳（`status.good` 权威健康信号；None 为旧运行时缺字段）。

@@ -2468,19 +2468,15 @@ fn bridge_mux_envelope(
     match event_type {
         "turn/start" => Some(BridgeEvent::TurnStarted { key, session_id }),
         "turn/end" => {
-            // reason 含 error 视为失败回合（退配额路径）；其余（stop/正常收尾）为成功。
-            let reason = event
-                .get("data")
-                .and_then(|d| d.get("reason"))
-                .and_then(|r| r.as_str())
-                .unwrap_or_default();
-            let ok = !reason.to_ascii_lowercase().contains("error");
+            // reason 是判别联合对象（{kind, error}），成败判定在 queqiao-dsh。
+            let reason = event.get("data").and_then(|d| d.get("reason"));
+            let (ok, error_text) = queqiao_dsh::turn::turn_end_outcome(reason);
             Some(BridgeEvent::TurnEnded {
                 key,
                 session_id,
                 ok,
-                // 原文透传给决策层——413 历史超限判定在 core（is_history_limit_error）。
-                error_text: (!ok).then(|| reason.to_string()),
+                // 失败原文透传给决策层——历史超限判定在 core（is_history_limit_error）。
+                error_text,
             })
         }
         // 其余帧（assistant/message、tool/*…）刷新租约心跳。
