@@ -26,9 +26,19 @@ static RETRYABLE: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("静态正则必然合法")
 });
 
-/// 会话历史超限模式（413 类，走退役重建路径而非重试路径）。
+/// 会话历史超限模式（413 消息条数超限、400 上下文窗口超限；走退役重建路径而非
+/// 重试路径——历史不会自己变短）。
 static HISTORY_LIMIT: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([r"(?i)chat_history_too_large", r"(?i)message_limit"]).expect("静态正则必然合法")
+    RegexSet::new([
+        r"(?i)chat_history_too_large",
+        r"(?i)message_limit",
+        // 上下文窗口超限：OpenAI 风格错误码、omniroute 预检原文、DSH 的 error.code
+        //（message 缺失时 bridge 回退传 code）。
+        r"(?i)context_length_exceeded",
+        r"(?i)exceeds?\s+context\s+window",
+        r"(?i)context_window_exceeded",
+    ])
+    .expect("静态正则必然合法")
 });
 
 /// 容量/限流/502/503 类瞬时错误判定——上游什么都没执行，退避重投通常就过。
@@ -52,9 +62,11 @@ pub fn retry_backoff(message: &str, attempt: u32) -> Option<Duration> {
     })
 }
 
-/// 会话历史超上游硬限（omniroute 上游 800 条消息，413 chat_history_too_large）。
+/// 会话历史超上游硬限：omniroute 上游 800 条消息（413 chat_history_too_large），
+/// 或上下文窗口超限（400 context_length_exceeded / "Input exceeds context window"）。
 /// 这类错误重试无效——历史不会自己变短；正确处理是退役 DSH 会话重建（桥侧记忆
-/// 保留、新会话空历史重新 bootstrap），再重投该回合。
+/// 保留、新会话空历史重新 bootstrap），再重投该回合。上下文超限平时由 DSH 自己
+/// 压缩恢复，以 error 回合收尾说明恢复已失败，退役重建是最后出路。
 pub fn is_history_limit_error(message: &str) -> bool {
     HISTORY_LIMIT.is_match(message)
 }
@@ -176,5 +188,28 @@ mod tests {
     #[test]
     fn capacity_not_history_limit() {
         assert!(!is_history_limit_error("503 chat_admission_busy"));
+    }
+
+    /// 实战上下文窗口超限报文（2026-12-15 真机，omniroute 预检拒绝）判定为历史
+    /// 超限——带 `400: {…}` 包装与纯文本两种形态都要认。
+    #[test]
+    fn live_context_overflow_is_history_limit() {
+        let wrapped = "400: {\"message\":\"Input exceeds context window for minimax-cn/MiniMax-M4: estimated 203972 input tokens, limit 200000. Reduce the prompt or route to a model with a larger context window.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}";
+        assert!(is_history_limit_error(wrapped));
+        let plain = "Input exceeds context window for minimax-cn/MiniMax-M4: estimated 219794 input tokens, limit 200000. Reduce the prompt or route to a model with a larger context window.";
+        assert!(is_history_limit_error(plain));
+    }
+
+    /// message 缺失时 bridge 回退传 DSH 的 error.code，同样判定为超限。
+    #[test]
+    fn dsh_context_code_is_history_limit() {
+        assert!(is_history_limit_error("CONTEXT_WINDOW_EXCEEDED"));
+    }
+
+    /// 上下文超限与瞬时错误互斥：不进重试路径（重投同样超限）。
+    #[test]
+    fn context_overflow_not_retryable() {
+        let plain = "Input exceeds context window for minimax-cn/MiniMax-M4: estimated 219794 input tokens, limit 200000.";
+        assert!(!is_retryable_agent_error(plain));
     }
 }

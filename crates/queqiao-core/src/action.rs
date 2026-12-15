@@ -73,7 +73,7 @@ pub enum BridgeEvent {
         key: String,
         session_id: String,
         ok: bool,
-        /// 失败回合的错误文本（`reason.error.message`，缺省回退 code；413 判定用）。
+        /// 失败回合的错误文本（`reason.error.message`，缺省回退 code；历史超限判定用）。
         error_text: Option<String>,
     },
     /// SnowLuma 心跳（`status.good` 权威健康信号；None 为旧运行时缺字段）。
@@ -101,7 +101,7 @@ pub enum BridgeAction {
     CancelTimer { key: String, timer: TimerKind },
     /// 失败回合退配额：回滚指定时刻记的唤醒（迁移红线之三）。
     RefundWakeTime { key: String, at: u64 },
-    /// 退役 DSH 会话映射（413 历史超限 / not-found：桥侧记忆保留，
+    /// 退役 DSH 会话映射（历史超限 / not-found：桥侧记忆保留，
     /// 下次投递按 fail-closed 重建新会话）。
     RetireSession { key: String },
     /// 状态落盘（节流由 bin 决定）。

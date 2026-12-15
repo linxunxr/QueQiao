@@ -2867,7 +2867,7 @@ impl Executor {
                     println!("[{now}] RefundWakeTime {key} @{at}");
                 }
                 BridgeAction::RetireSession { key } => {
-                    // 413 历史超限退役：桥侧记忆保留，下次投递 fail-closed 重建。
+                    // 历史超限（413 / 上下文窗口超限）退役：桥侧记忆保留，下次投递 fail-closed 重建。
                     if let Ok(mut m) = self.sessions.lock() {
                         m.retire(&key);
                     }

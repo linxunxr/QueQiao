@@ -324,7 +324,7 @@ impl SessionManager {
         }
     }
 
-    /// 退役会话映射（413 历史超限 / DSH 侧消失 / 模式切换 reconcile 用）。
+    /// 退役会话映射（历史超限 / DSH 侧消失 / 模式切换 reconcile 用）。
     pub fn retire(&mut self, key: &str) {
         self.sessions.sessions.remove(key);
         self.sessions.session_policies.remove(key);

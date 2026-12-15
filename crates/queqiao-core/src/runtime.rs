@@ -111,7 +111,7 @@ pub struct DecideRules {
     pub turn_lease_ms: u64,
     /// 暂存兜底时长（默认 35min，必须 > 租约）。
     pub pending_fallback_ms: u64,
-    /// 历史超限退役冷却（默认 10min：冷却内重复 413 不再触发，防误判循环）。
+    /// 历史超限退役冷却（默认 10min：冷却内重复超限不再触发，防误判循环）。
     pub history_trim_cooldown_ms: u64,
     /// 历史超限退役后的重投延迟（默认 3s）。
     pub history_trim_resend_ms: u64,
@@ -502,7 +502,7 @@ pub fn soften_wake(wake: &TriggerRules) -> TriggerRules {
 }
 
 /// 历史超限重投（绕频率判定）：与 fire_wake 同样记账与动作，但不吃频率窗——
-/// 失败回合已退配额，重投再被限流会把 413 修复死锁在冷却里。
+/// 失败回合已退配额，重投再被限流会把超限修复死锁在冷却里。
 fn force_wake(
     rt: &mut SessionRuntime,
     reason: &str,
@@ -570,9 +570,9 @@ fn on_turn_ended(
                 message: format!("[{}] error 回合退配额（回滚 @{at}）", rt.key),
             });
         }
-        // 历史超限（413 chat_history_too_large）：重试无效——退役 DSH 会话
-        // 重建（桥侧记忆保留）+ 3s 后重投；10min 冷却防误判循环
-        //（Node [history-trim] 同源；连续 413 不该把会话锁进频率限制）。
+        // 历史超限（413 消息条数 / 400 上下文窗口超限，见 retry::is_history_limit_error）：
+        // 重试无效——退役 DSH 会话重建（桥侧记忆保留）+ 3s 后重投；10min 冷却防
+        // 误判循环（Node [history-trim] 同源；连续超限不该把会话锁进频率限制）。
         if let Some(text) = error_text
             && crate::retry::is_history_limit_error(text)
             && now_ms.saturating_sub(rt.history_trim_at) > rules.history_trim_cooldown_ms
@@ -1280,6 +1280,35 @@ mod history_trim_tests {
             !actions
                 .iter()
                 .any(|a| matches!(a, BridgeAction::RetireSession { .. }))
+        );
+    }
+
+    /// 上下文窗口超限与 413 同路（2026-12-15 真机报文）：退役 + 3s 重投——DSH 自身
+    /// 的压缩恢复失败后才会以 error 回合收尾，重投同样超限，重建是最后出路。
+    /// 不走瞬时错误重投，也不把报错亮到群里（与 413 一致）。
+    #[test]
+    fn context_overflow_retires_like_history_limit() {
+        let mut r = rt();
+        r.last_wake_at = Some(10_000_000);
+        let text = "400: {\"message\":\"Input exceeds context window for minimax-cn/MiniMax-M4: estimated 203972 input tokens, limit 200000. Reduce the prompt or route to a model with a larger context window.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}";
+        let actions = decide1(&mut r, &err_turn(text), 10_001_000);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, BridgeAction::RetireSession { key } if key == "group:1"))
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            BridgeAction::ScheduleTimer {
+                timer: TimerKind::HistoryTrim,
+                delay_ms: 3000,
+                ..
+            }
+        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, BridgeAction::SendMessage { .. }))
         );
     }
 }
